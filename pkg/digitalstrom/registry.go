@@ -3,10 +3,12 @@ package digitalstrom
 import (
 	"errors"
 	"github.com/rs/zerolog/log"
+	"reflect"
 	"sync"
 )
 
 type DeviceChangeCallback func(deviceId string, outputId string, oldValue float64, newValue float64)
+type ZoneChangeCallback func(zoneId string, oldStatus ZoneStatus, newStatus ZoneStatus)
 
 // Registry The registry hold the current structure of the appartement and the latest known state
 type Registry interface {
@@ -31,6 +33,13 @@ type Registry interface {
 	DeviceChangeUnsubscribe(deviceId string) error
 }
 
+type ZoneStatusRegistry interface {
+	GetZones() ([]Zone, error)
+	GetZoneStatuses() ([]ZoneStatus, error)
+	ZoneChangeSubscribe(id string, callback ZoneChangeCallback) error
+	ZoneChangeUnsubscribe(id string) error
+}
+
 type registry struct {
 	digitalstromClient Client
 
@@ -44,14 +53,17 @@ type registry struct {
 	functionBlocksLookup map[string]FunctionBlock
 
 	deviceChangeCallbacks map[string]DeviceChangeCallback
+	zoneChangeCallbacks   map[string]ZoneChangeCallback
 
-	registryLoading sync.Mutex
+	registryLoading   sync.Mutex
+	apartmentStatusMu sync.RWMutex
 }
 
 func NewRegistry(digitalstromClient Client) Registry {
 	return &registry{
 		digitalstromClient:    digitalstromClient,
 		deviceChangeCallbacks: make(map[string]DeviceChangeCallback),
+		zoneChangeCallbacks:   make(map[string]ZoneChangeCallback),
 	}
 }
 
@@ -86,6 +98,19 @@ func (r *registry) GetDevices() ([]Device, error) {
 	return r.apartment.Included.Devices, nil
 }
 
+func (r *registry) GetZones() ([]Zone, error) {
+	return r.apartment.Included.Zones, nil
+}
+
+func (r *registry) GetZoneStatuses() ([]ZoneStatus, error) {
+	r.apartmentStatusMu.RLock()
+	defer r.apartmentStatusMu.RUnlock()
+	if r.apartmentStatus == nil {
+		return nil, errors.New("Apartment status is not loaded")
+	}
+	return r.apartmentStatus.Included.Zones, nil
+}
+
 func (r *registry) GetDevice(deviceId string) (Device, error) {
 	device, ok := r.devicesLookup[deviceId]
 	if ok {
@@ -115,6 +140,12 @@ func (r *registry) GetOutputsOfDevice(deviceId string) ([]Output, error) {
 }
 
 func (r *registry) GetOutputValuesOfDevice(deviceId string) ([]OutputValue, error) {
+	r.apartmentStatusMu.RLock()
+	defer r.apartmentStatusMu.RUnlock()
+	if r.apartmentStatus == nil {
+		return nil, errors.New("Apartment status is not loaded")
+	}
+
 	outputs := []OutputValue{}
 	for _, device := range r.apartmentStatus.Included.Devices {
 		if device.DeviceId == deviceId {
@@ -236,16 +267,56 @@ func (r *registry) DeviceChangeUnsubscribe(deviceId string) error {
 	return nil
 }
 
+func (r *registry) ZoneChangeSubscribe(id string, callback ZoneChangeCallback) error {
+	r.apartmentStatusMu.Lock()
+	defer r.apartmentStatusMu.Unlock()
+	if _, exists := r.zoneChangeCallbacks[id]; exists {
+		return errors.New("Callback already registered for " + id)
+	}
+	r.zoneChangeCallbacks[id] = callback
+	return nil
+}
+
+func (r *registry) ZoneChangeUnsubscribe(id string) error {
+	r.apartmentStatusMu.Lock()
+	defer r.apartmentStatusMu.Unlock()
+	if _, exists := r.zoneChangeCallbacks[id]; !exists {
+		return errors.New("No callback registered for " + id)
+	}
+	delete(r.zoneChangeCallbacks, id)
+	return nil
+}
+
 func (r *registry) updateApartmentStatusAndFireChangeEvents() error {
-	oldStatus := r.apartmentStatus
 	newStatus, err := r.digitalstromClient.GetApartmentStatus()
 	if err != nil {
 		return err
 	}
+
+	r.apartmentStatusMu.Lock()
+	oldStatus := r.apartmentStatus
 	r.apartmentStatus = newStatus
+	zoneCallbacks := make([]ZoneChangeCallback, 0, len(r.zoneChangeCallbacks))
+	for _, callback := range r.zoneChangeCallbacks {
+		zoneCallbacks = append(zoneCallbacks, callback)
+	}
+	r.apartmentStatusMu.Unlock()
 
 	if oldStatus != nil {
 		// Check diff and broadcast events
+		oldZoneStatusLookup := make(map[string]ZoneStatus)
+		for _, zone := range oldStatus.Included.Zones {
+			oldZoneStatusLookup[zone.ZoneId] = zone
+		}
+		for _, newZone := range newStatus.Included.Zones {
+			oldZone, exists := oldZoneStatusLookup[newZone.ZoneId]
+			if exists && reflect.DeepEqual(oldZone.Attributes, newZone.Attributes) {
+				continue
+			}
+			for _, callback := range zoneCallbacks {
+				callback(newZone.ZoneId, oldZone, newZone)
+			}
+		}
 
 		oldStatusLookup := make(map[string]map[string]OutputValue)
 		for _, device := range oldStatus.Included.Devices {

@@ -219,6 +219,21 @@ type ApartmentStatus struct {
 
 type ApartmentStatusIncluded struct {
 	Devices []DeviceStatus `mapstructure:"dsDevices"`
+	Zones   []ZoneStatus   `mapstructure:"zones"`
+}
+
+type ZoneStatus struct {
+	ZoneId     string               `mapstructure:"id"`
+	Type       string               `mapstructure:"type"`
+	Attributes ZoneStatusAttributes `mapstructure:"attributes"`
+}
+
+type ZoneStatusAttributes struct {
+	Measurements ZoneStatusMeasurements `mapstructure:"measurements"`
+}
+
+type ZoneStatusMeasurements struct {
+	Motion *bool `mapstructure:"motion"`
 }
 
 type DeviceStatus struct {
