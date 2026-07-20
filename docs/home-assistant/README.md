@@ -14,6 +14,22 @@ HOME_ASSISTANT_DISCOVERY_PREFIX: "homeassistant"
 HOME_ASSISTANT_REMOVE_REGEXP_FROM_NAME: "(light|cover|blind)"
 ```
 
+## Motion sensors
+
+Motion-capable Digitalstrom zones are discovered as Home Assistant MQTT binary sensors. The modern Digitalstrom API
+reports motion as a zone-level measurement, so one entity represents the combined motion state of that zone even when
+multiple physical detectors are assigned to it.
+
+The state topic is:
+
+```text
+digitalstrom/motion_sensors/zone_ZONE_ID/motion/state
+```
+
+States use `ON` and `OFF`. Motion zones are detected when `digitalstrom-mqtt` starts; restart the bridge after changing
+motion-detector assignments in Digitalstrom. With `MQTT_RETAIN=false`, a motion entity can remain unknown after a
+restart until the next motion change because its state is intentionally not retained.
+
 ## Example of configuration
 
 If you still want to configure manually the entities, here there is an example:

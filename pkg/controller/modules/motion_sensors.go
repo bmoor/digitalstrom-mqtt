@@ -32,9 +32,10 @@ type MotionSensorModule struct {
 	zoneRegistry digitalstrom.ZoneStatusRegistry
 
 	// stateMu serializes initial state publishing with subscribed updates.
-	stateMu     sync.Mutex
-	subscribed  bool
-	motionZones map[string]motionZone
+	stateMu              sync.Mutex
+	subscribed           bool
+	motionZones          map[string]motionZone
+	restartRequiredZones map[string]struct{}
 }
 
 func (c *MotionSensorModule) Start() error {
@@ -70,6 +71,7 @@ func (c *MotionSensorModule) Start() error {
 	}
 	log.Debug().Int("statusCount", len(statuses)).Msg("Loaded initial DigitalStrom zone statuses for motion")
 	c.motionZones = make(map[string]motionZone)
+	c.restartRequiredZones = make(map[string]struct{})
 	for _, status := range statuses {
 		if status.Attributes.Measurements.Motion == nil {
 			continue
@@ -113,17 +115,51 @@ func (c *MotionSensorModule) onZoneChange(_ string, oldStatus digitalstrom.ZoneS
 
 	oldMotion := oldStatus.Attributes.Measurements.Motion
 	motion := status.Attributes.Measurements.Motion
-	if motion == nil || (oldMotion != nil && *oldMotion == *motion) {
+	if motion == nil {
+		if oldMotion == nil {
+			return
+		}
+		zone, exists := c.motionZones[status.ZoneId]
+		if !exists {
+			delete(c.restartRequiredZones, status.ZoneId)
+			return
+		}
+		delete(c.motionZones, status.ZoneId)
+		c.restartRequiredZones[status.ZoneId] = struct{}{}
+		log.Warn().
+			Str("zoneId", zone.id).
+			Str("zone", zone.name).
+			Msg("DigitalStrom motion measurement removed; publishing OFF and requiring restart; retained discovery may require manual cleanup")
+		if err := c.publishMotionState(zone, false); err != nil {
+			c.logPublishError(zone, err)
+		}
 		return
 	}
-	if err := c.publishMotion(status); err != nil {
-		zone := c.motionZones[status.ZoneId]
-		log.Error().
-			Err(err).
-			Str("zoneId", status.ZoneId).
-			Str("zone", zone.name).
-			Msg("Error publishing motion zone state")
+	if oldMotion != nil && *oldMotion == *motion {
+		return
 	}
+	zone, exists := c.motionZones[status.ZoneId]
+	if !exists {
+		if _, alreadyReported := c.restartRequiredZones[status.ZoneId]; alreadyReported {
+			return
+		}
+		c.restartRequiredZones[status.ZoneId] = struct{}{}
+		log.Warn().
+			Str("zoneId", status.ZoneId).
+			Msg("DigitalStrom motion measurement discovered for an unknown zone; restart required for Home Assistant discovery")
+		return
+	}
+	if err := c.publishMotionState(zone, *motion); err != nil {
+		c.logPublishError(zone, err)
+	}
+}
+
+func (c *MotionSensorModule) logPublishError(zone motionZone, err error) {
+	log.Error().
+		Err(err).
+		Str("zoneId", zone.id).
+		Str("zone", zone.name).
+		Msg("Error publishing motion zone state")
 }
 
 func (c *MotionSensorModule) failStart(startErr error) error {
@@ -151,15 +187,18 @@ func (c *MotionSensorModule) publishMotion(status digitalstrom.ZoneStatus) error
 	if !exists || status.Attributes.Measurements.Motion == nil {
 		return nil
 	}
+	return c.publishMotionState(zone, *status.Attributes.Measurements.Motion)
+}
 
+func (c *MotionSensorModule) publishMotionState(zone motionZone, motion bool) error {
 	state := motionStateOff
-	if *status.Attributes.Measurements.Motion {
+	if motion {
 		state = motionStateOn
 	}
 	log.Debug().
 		Str("zoneId", zone.id).
 		Str("zone", zone.name).
-		Bool("motion", *status.Attributes.Measurements.Motion).
+		Bool("motion", motion).
 		Msg("Publishing motion zone state")
 	if err := c.mqttClient.Publish(c.motionStateTopic(zone), state); err != nil {
 		return fmt.Errorf("error publishing motion state for zone %s: %w", zone.id, err)
@@ -212,9 +251,10 @@ func (c *MotionSensorModule) motionStateTopic(zone motionZone) string {
 
 func NewMotionSensorModule(mqttClient mqtt.Client, _ digitalstrom.Client, dsRegistry digitalstrom.Registry, _ *config.Config) Module {
 	return &MotionSensorModule{
-		mqttClient:  mqttClient,
-		dsRegistry:  dsRegistry,
-		motionZones: make(map[string]motionZone),
+		mqttClient:           mqttClient,
+		dsRegistry:           dsRegistry,
+		motionZones:          make(map[string]motionZone),
+		restartRequiredZones: make(map[string]struct{}),
 	}
 }
 

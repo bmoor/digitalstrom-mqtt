@@ -64,6 +64,10 @@ variables.
 |          | HOME_ASSISTANT_DISCOVERY_PREFIX        | Topic prefix where to publish the MQTT Discovery messaged for Home Assistant     | `homeassistant` |                             |
 |          | HOME_ASSISTANT_REMOVE_REGEXP_FROM_NAME | Regular expression to remove from device names when announcing to Home Assistant |                 | `"(light\|cover)"`          
 
+State topics, including zone motion, follow `MQTT_RETAIN`. With `MQTT_RETAIN=false`, Home Assistant can report a state
+as unknown after a bridge or Home Assistant restart until the next Digitalstrom state change is published. Keep the
+default `true` when consumers need an immediate state after subscribing.
+
 ### Metering traffic
 
 The meterings module polls `api/v1/apartment/meterings/values` periodically. Large digitalSTROM installations can return
@@ -115,6 +119,10 @@ The topic format is as follows for the devices:
 The topic format is as follows for the meterings:
 
 `{prefix}/meterings/{deviceName}/{channel}/state`
+
+The topic format for motion-capable zones is:
+
+`{prefix}/motion_sensors/zone_{zoneId}/motion/state`
 
 The server status topic is
 
@@ -176,6 +184,22 @@ digitalstrom/devices/DEVICE_NAME/shadeOpeningAngleOutside/command
 digitalstrom/meterings/chambres/consumptionW/state
 digitalstrom/meterings/chambres/energyWs/state
 ```
+
+### Motion-capable zones
+
+```
+digitalstrom/motion_sensors/zone_ZONE_ID/motion/state
+```
+
+The state is `ON` or `OFF`. Motion comes from the modern apartment status and represents the aggregated state of a
+Digitalstrom zone, not an individual physical detector. Multiple detectors assigned to the same zone therefore share
+one MQTT topic and one Home Assistant binary sensor.
+
+Motion capabilities and Home Assistant discovery entries are built at startup. Restart `digitalstrom-mqtt` after
+adding, removing, or reassigning motion detectors in Digitalstrom. When a zone loses its motion measurement while the
+bridge is running, the bridge publishes `OFF` and logs that discovery cleanup requires a restart. If an obsolete
+retained Home Assistant discovery entry remains after a permanent removal, clear
+`{discovery-prefix}/binary_sensor/digitalstrom_zone_{zoneId}/motion/config` from the MQTT broker.
 
 ## Tested devices
 

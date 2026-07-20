@@ -310,17 +310,78 @@ func TestMotionModuleWithoutMotionMeasurementsDoesNotSubscribe(t *testing.T) {
 
 func TestMotionModuleIgnoresUnchangedMotionState(t *testing.T) {
 	mqttClient := &motionTestMQTTClient{}
+	registry := &motionRegistryStub{
+		zones:    []digitalstrom.Zone{{ZoneId: "42", Attributes: digitalstrom.ZoneAttributes{Name: "Entryway"}}},
+		statuses: []digitalstrom.ZoneStatus{motionZoneStatus("42", true)},
+	}
 	module := &MotionSensorModule{
-		mqttClient: mqttClient,
-		motionZones: map[string]motionZone{
-			"42": {id: "42", name: "Entryway"},
-		},
+		mqttClient:   mqttClient,
+		zoneRegistry: registry,
+		motionZones:  make(map[string]motionZone),
+	}
+	if err := module.Start(); err != nil {
+		t.Fatalf("expected motion module to start: %v", err)
 	}
 
-	module.onZoneChange("42", motionZoneStatus("42", true), motionZoneStatus("42", true))
+	registry.callback("42", motionZoneStatus("42", true), motionZoneStatus("42", true))
 
-	if len(mqttClient.publishes) != 0 {
-		t.Fatalf("expected unchanged motion state to be ignored, got %d publishes", len(mqttClient.publishes))
+	if len(mqttClient.publishes) != 1 {
+		t.Fatalf("expected only the initial motion publish, got %d publishes", len(mqttClient.publishes))
+	}
+}
+
+func TestMotionModulePublishesOffWhenMotionMeasurementIsRemoved(t *testing.T) {
+	mqttClient := &motionTestMQTTClient{}
+	registry := &motionRegistryStub{
+		zones:    []digitalstrom.Zone{{ZoneId: "42", Attributes: digitalstrom.ZoneAttributes{Name: "Entryway"}}},
+		statuses: []digitalstrom.ZoneStatus{motionZoneStatus("42", true)},
+	}
+	module := &MotionSensorModule{
+		mqttClient:   mqttClient,
+		zoneRegistry: registry,
+		motionZones:  make(map[string]motionZone),
+	}
+	if err := module.Start(); err != nil {
+		t.Fatalf("expected motion module to start: %v", err)
+	}
+
+	registry.callback("42", motionZoneStatus("42", true), digitalstrom.ZoneStatus{ZoneId: "42"})
+
+	assertMotionPublish(t, mqttClient.publishes, 1, "motion_sensors/zone_42/motion/state", motionStateOff)
+	if _, exists := module.motionZones["42"]; exists {
+		t.Fatal("expected zone without a motion measurement to be removed from the active motion zones")
+	}
+	if _, exists := module.restartRequiredZones["42"]; !exists {
+		t.Fatal("expected the removed motion zone to be marked as requiring a restart")
+	}
+}
+
+func TestMotionModuleRequiresRestartForNewMotionZone(t *testing.T) {
+	mqttClient := &motionTestMQTTClient{}
+	registry := &motionRegistryStub{
+		zones:    []digitalstrom.Zone{{ZoneId: "42", Attributes: digitalstrom.ZoneAttributes{Name: "Entryway"}}},
+		statuses: []digitalstrom.ZoneStatus{motionZoneStatus("42", false)},
+	}
+	module := &MotionSensorModule{
+		mqttClient:   mqttClient,
+		zoneRegistry: registry,
+		motionZones:  make(map[string]motionZone),
+	}
+	if err := module.Start(); err != nil {
+		t.Fatalf("expected motion module to start: %v", err)
+	}
+
+	registry.callback("7", digitalstrom.ZoneStatus{ZoneId: "7"}, motionZoneStatus("7", true))
+	registry.callback("7", motionZoneStatus("7", true), motionZoneStatus("7", false))
+
+	if len(mqttClient.publishes) != 1 {
+		t.Fatalf("expected an unknown motion zone not to publish without discovery, got %d publishes", len(mqttClient.publishes))
+	}
+	if _, exists := module.motionZones["7"]; exists {
+		t.Fatal("expected new motion zone to require a restart before becoming active")
+	}
+	if _, exists := module.restartRequiredZones["7"]; !exists {
+		t.Fatal("expected the new motion zone to be marked as requiring a restart")
 	}
 }
 
