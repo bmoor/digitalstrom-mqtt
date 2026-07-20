@@ -62,11 +62,13 @@ func (c *MotionSensorModule) Start() error {
 		return err
 	}
 	c.subscribed = true
+	log.Debug().Str("subscription", motionSensors).Msg("Subscribed to DigitalStrom motion zone changes")
 
 	statuses, err := c.zoneRegistry.GetZoneStatuses()
 	if err != nil {
 		return c.failStart(err)
 	}
+	log.Debug().Int("statusCount", len(statuses)).Msg("Loaded initial DigitalStrom zone statuses for motion")
 	c.motionZones = make(map[string]motionZone)
 	for _, status := range statuses {
 		if status.Attributes.Measurements.Motion == nil {
@@ -140,6 +142,7 @@ func (c *MotionSensorModule) unsubscribe() error {
 		return err
 	}
 	c.subscribed = false
+	log.Debug().Str("subscription", motionSensors).Msg("Unsubscribed from DigitalStrom motion zone changes")
 	return nil
 }
 
