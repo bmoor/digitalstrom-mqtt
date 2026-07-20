@@ -164,6 +164,45 @@ func TestRegistryZoneCallbacksAreConcurrentSafe(t *testing.T) {
 	}
 }
 
+func TestRegistryDeviceCallbacksAreConcurrentSafe(t *testing.T) {
+	registry := NewRegistry(nil).(*registry)
+	start := make(chan struct{})
+	errors := make(chan error, 2)
+	var workers sync.WaitGroup
+	workers.Add(2)
+
+	go func() {
+		defer workers.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			if err := registry.DeviceChangeSubscribe("device-1", func(string, string, float64, float64) {}); err != nil {
+				errors <- err
+				return
+			}
+			if err := registry.DeviceChangeUnsubscribe("device-1"); err != nil {
+				errors <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			if callback, exists := registry.getDeviceChangeCallback("device-1"); exists {
+				callback("device-1", "output-1", 0, 1)
+			}
+		}
+	}()
+
+	close(start)
+	workers.Wait()
+	close(errors)
+	for err := range errors {
+		t.Fatalf("concurrent device callback access failed: %v", err)
+	}
+}
+
 func apartmentStatusWithMotion(zoneID string, motion *bool) *ApartmentStatus {
 	return &ApartmentStatus{
 		Included: ApartmentStatusIncluded{

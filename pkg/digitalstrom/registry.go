@@ -59,6 +59,7 @@ type registry struct {
 	zoneChangeCallbacks   map[string]ZoneChangeCallback
 
 	registryLoading   sync.Mutex
+	deviceChangeMu    sync.RWMutex
 	apartmentStatusMu sync.RWMutex
 }
 
@@ -253,6 +254,8 @@ func (r *registry) updateMeterings() error {
 }
 
 func (r *registry) DeviceChangeSubscribe(deviceId string, callback DeviceChangeCallback) error {
+	r.deviceChangeMu.Lock()
+	defer r.deviceChangeMu.Unlock()
 	_, exists := r.deviceChangeCallbacks[deviceId]
 	if exists {
 		return errors.New("Callback already registered for device " + deviceId)
@@ -262,12 +265,21 @@ func (r *registry) DeviceChangeSubscribe(deviceId string, callback DeviceChangeC
 }
 
 func (r *registry) DeviceChangeUnsubscribe(deviceId string) error {
+	r.deviceChangeMu.Lock()
+	defer r.deviceChangeMu.Unlock()
 	_, exists := r.deviceChangeCallbacks[deviceId]
 	if !exists {
 		return errors.New("No callback registered for device " + deviceId)
 	}
 	delete(r.deviceChangeCallbacks, deviceId)
 	return nil
+}
+
+func (r *registry) getDeviceChangeCallback(deviceId string) (DeviceChangeCallback, bool) {
+	r.deviceChangeMu.RLock()
+	defer r.deviceChangeMu.RUnlock()
+	callback, exists := r.deviceChangeCallbacks[deviceId]
+	return callback, exists
 }
 
 func (r *registry) ZoneChangeSubscribe(id string, callback ZoneChangeCallback) error {
@@ -343,7 +355,7 @@ func (r *registry) updateApartmentStatusAndFireChangeEvents() error {
 							Float64("newValue", newOutput.TargetValue).
 							Msg("Output value changed")
 
-						callback, exists := r.deviceChangeCallbacks[device.DeviceId]
+						callback, exists := r.getDeviceChangeCallback(device.DeviceId)
 						if exists {
 							callback(device.DeviceId, newOutput.OutputId, oldOutput.TargetValue, newOutput.TargetValue)
 						}
