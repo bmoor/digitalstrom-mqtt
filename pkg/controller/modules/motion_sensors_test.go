@@ -3,6 +3,7 @@ package modules
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
@@ -19,6 +20,39 @@ type motionTestMQTTClient struct {
 	prefix     string
 	publishes  []motionPublish
 	publishErr error
+}
+
+type orderedMotionMQTTClient struct {
+	motionTestMQTTClient
+
+	mu                  sync.Mutex
+	firstPublishStarted chan struct{}
+	releaseFirstPublish chan struct{}
+	publishCalls        int
+	orderedPublishes    []motionPublish
+}
+
+func (c *orderedMotionMQTTClient) Publish(topic string, message interface{}) error {
+	c.mu.Lock()
+	publishCall := c.publishCalls
+	c.publishCalls++
+	c.mu.Unlock()
+
+	if publishCall == 0 {
+		close(c.firstPublishStarted)
+		<-c.releaseFirstPublish
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.orderedPublishes = append(c.orderedPublishes, motionPublish{topic: topic, message: fmt.Sprint(message)})
+	return nil
+}
+
+func (c *orderedMotionMQTTClient) publishes() []motionPublish {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]motionPublish(nil), c.orderedPublishes...)
 }
 
 func (c *motionTestMQTTClient) Connect() error    { return nil }
@@ -42,15 +76,16 @@ func (c *motionTestMQTTClient) RawClient() pahomqtt.Client { return nil }
 
 type motionRegistryStub struct {
 	digitalstrom.Registry
-	zones          []digitalstrom.Zone
-	zonesErr       error
-	statuses       []digitalstrom.ZoneStatus
-	statusesErr    error
-	callbackID     string
-	callback       digitalstrom.ZoneChangeCallback
-	subscribeErr   error
-	unsubscribed   string
-	unsubscribeErr error
+	zones            []digitalstrom.Zone
+	zonesErr         error
+	statuses         []digitalstrom.ZoneStatus
+	statusesErr      error
+	callbackID       string
+	callback         digitalstrom.ZoneChangeCallback
+	subscribeErr     error
+	unsubscribed     string
+	unsubscribeCalls int
+	unsubscribeErr   error
 }
 
 func (r *motionRegistryStub) GetZones() ([]digitalstrom.Zone, error) { return r.zones, r.zonesErr }
@@ -64,7 +99,14 @@ func (r *motionRegistryStub) ZoneChangeSubscribe(id string, callback digitalstro
 }
 func (r *motionRegistryStub) ZoneChangeUnsubscribe(id string) error {
 	r.unsubscribed = id
-	return r.unsubscribeErr
+	r.unsubscribeCalls++
+	if r.unsubscribeErr != nil {
+		return r.unsubscribeErr
+	}
+	if r.callbackID == id {
+		r.callback = nil
+	}
+	return nil
 }
 
 func TestMotionModuleUsesModernZoneMeasurements(t *testing.T) {
@@ -157,6 +199,44 @@ func TestMotionModulePublishesOffImmediatelyAfterZoneChange(t *testing.T) {
 	assertMotionPublish(t, mqttClient.publishes, 1, "motion_sensors/zone_42/motion/state", motionStateOff)
 }
 
+func TestMotionModulePublishesSubscribedChangesAfterInitialState(t *testing.T) {
+	mqttClient := &orderedMotionMQTTClient{
+		firstPublishStarted: make(chan struct{}),
+		releaseFirstPublish: make(chan struct{}),
+	}
+	registry := &motionRegistryStub{
+		zones:    []digitalstrom.Zone{{ZoneId: "42", Attributes: digitalstrom.ZoneAttributes{Name: "Entryway"}}},
+		statuses: []digitalstrom.ZoneStatus{motionZoneStatus("42", false)},
+	}
+	module := &MotionSensorModule{
+		mqttClient:   mqttClient,
+		zoneRegistry: registry,
+		motionZones:  make(map[string]motionZone),
+	}
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- module.Start()
+	}()
+	<-mqttClient.firstPublishStarted
+
+	changeDone := make(chan struct{})
+	go func() {
+		registry.callback("42", motionZoneStatus("42", false), motionZoneStatus("42", true))
+		close(changeDone)
+	}()
+	close(mqttClient.releaseFirstPublish)
+
+	if err := <-startDone; err != nil {
+		t.Fatalf("expected motion module to start: %v", err)
+	}
+	<-changeDone
+
+	publishes := mqttClient.publishes()
+	assertMotionPublish(t, publishes, 0, "motion_sensors/zone_42/motion/state", motionStateOff)
+	assertMotionPublish(t, publishes, 1, "motion_sensors/zone_42/motion/state", motionStateOn)
+}
+
 func TestMotionModuleFailsStartAndUnsubscribesWhenInitialPublishFails(t *testing.T) {
 	publishErr := errors.New("MQTT unavailable")
 	mqttClient := &motionTestMQTTClient{publishErr: publishErr}
@@ -222,6 +302,9 @@ func TestMotionModuleWithoutMotionMeasurementsDoesNotSubscribe(t *testing.T) {
 	}
 	if registry.callback != nil {
 		t.Fatal("expected module without motion zones not to subscribe")
+	}
+	if registry.unsubscribed != motionSensors {
+		t.Fatalf("expected unused motion subscription to be removed, got %q", registry.unsubscribed)
 	}
 }
 
@@ -302,6 +385,7 @@ func TestMotionModuleUnsubscribesOnStop(t *testing.T) {
 	registry := &motionRegistryStub{}
 	module := &MotionSensorModule{
 		zoneRegistry: registry,
+		subscribed:   true,
 		motionZones: map[string]motionZone{
 			"42": {id: "42", name: "Entryway"},
 		},
@@ -311,6 +395,12 @@ func TestMotionModuleUnsubscribesOnStop(t *testing.T) {
 	}
 	if registry.unsubscribed != motionSensors {
 		t.Fatalf("expected motion subscription to be removed, got %q", registry.unsubscribed)
+	}
+	if err := module.Stop(); err != nil {
+		t.Fatalf("expected repeated stop to be harmless: %v", err)
+	}
+	if registry.unsubscribeCalls != 1 {
+		t.Fatalf("expected exactly one unsubscribe call, got %d", registry.unsubscribeCalls)
 	}
 }
 

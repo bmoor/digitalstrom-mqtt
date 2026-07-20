@@ -2,9 +2,10 @@ package digitalstrom
 
 import (
 	"errors"
-	"github.com/rs/zerolog/log"
 	"reflect"
 	"sync"
+
+	"github.com/rs/zerolog/log"
 )
 
 type DeviceChangeCallback func(deviceId string, outputId string, oldValue float64, newValue float64)
@@ -33,6 +34,8 @@ type Registry interface {
 	DeviceChangeUnsubscribe(deviceId string) error
 }
 
+// ZoneStatusRegistry exposes the modern, room-level status stream used by
+// modules that do not need to identify a physical DigitalStrom device.
 type ZoneStatusRegistry interface {
 	GetZones() ([]Zone, error)
 	GetZoneStatuses() ([]ZoneStatus, error)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"sync"
 
 	"github.com/gaetancollaud/digitalstrom-mqtt/pkg/config"
 	"github.com/gaetancollaud/digitalstrom-mqtt/pkg/digitalstrom"
@@ -24,11 +25,15 @@ type motionZone struct {
 	name string
 }
 
+// MotionSensorModule publishes zone-level motion measurements to MQTT and Home Assistant.
 type MotionSensorModule struct {
 	mqttClient   mqtt.Client
 	dsRegistry   digitalstrom.Registry
 	zoneRegistry digitalstrom.ZoneStatusRegistry
 
+	// stateMu serializes initial state publishing with subscribed updates.
+	stateMu     sync.Mutex
+	subscribed  bool
 	motionZones map[string]motionZone
 }
 
@@ -50,10 +55,19 @@ func (c *MotionSensorModule) Start() error {
 		zoneNames[zone.ZoneId] = zone.Attributes.Name
 	}
 
-	statuses, err := c.zoneRegistry.GetZoneStatuses()
-	if err != nil {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	if err := c.zoneRegistry.ZoneChangeSubscribe(motionSensors, c.onZoneChange); err != nil {
 		return err
 	}
+	c.subscribed = true
+
+	statuses, err := c.zoneRegistry.GetZoneStatuses()
+	if err != nil {
+		return c.failStart(err)
+	}
+	c.motionZones = make(map[string]motionZone)
 	for _, status := range statuses {
 		if status.Attributes.Measurements.Motion == nil {
 			continue
@@ -66,20 +80,16 @@ func (c *MotionSensorModule) Start() error {
 	}
 
 	if len(c.motionZones) == 0 {
+		if err := c.unsubscribe(); err != nil {
+			return fmt.Errorf("error removing unused motion zone subscription: %w", err)
+		}
 		log.Info().Msg("No DigitalStrom zones with motion measurements found")
 		return nil
 	}
 
-	if err := c.zoneRegistry.ZoneChangeSubscribe(motionSensors, c.onZoneChange); err != nil {
-		return err
-	}
 	for _, status := range statuses {
 		if err := c.publishMotion(status); err != nil {
-			if unsubscribeErr := c.zoneRegistry.ZoneChangeUnsubscribe(motionSensors); unsubscribeErr != nil {
-				return errors.Join(err,
-					fmt.Errorf("error removing motion zone subscription: %w", unsubscribeErr))
-			}
-			return err
+			return c.failStart(err)
 		}
 	}
 	log.Info().Int("count", len(c.motionZones)).Msg("DigitalStrom motion zones found")
@@ -87,13 +97,18 @@ func (c *MotionSensorModule) Start() error {
 }
 
 func (c *MotionSensorModule) Stop() error {
-	if len(c.motionZones) == 0 {
-		return nil
-	}
-	return c.zoneRegistry.ZoneChangeUnsubscribe(motionSensors)
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.unsubscribe()
 }
 
 func (c *MotionSensorModule) onZoneChange(_ string, oldStatus digitalstrom.ZoneStatus, status digitalstrom.ZoneStatus) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if !c.subscribed {
+		return
+	}
+
 	oldMotion := oldStatus.Attributes.Measurements.Motion
 	motion := status.Attributes.Measurements.Motion
 	if motion == nil || (oldMotion != nil && *oldMotion == *motion) {
@@ -107,6 +122,25 @@ func (c *MotionSensorModule) onZoneChange(_ string, oldStatus digitalstrom.ZoneS
 			Str("zone", zone.name).
 			Msg("Error publishing motion zone state")
 	}
+}
+
+func (c *MotionSensorModule) failStart(startErr error) error {
+	if unsubscribeErr := c.unsubscribe(); unsubscribeErr != nil {
+		return errors.Join(startErr,
+			fmt.Errorf("error removing motion zone subscription: %w", unsubscribeErr))
+	}
+	return startErr
+}
+
+func (c *MotionSensorModule) unsubscribe() error {
+	if !c.subscribed {
+		return nil
+	}
+	if err := c.zoneRegistry.ZoneChangeUnsubscribe(motionSensors); err != nil {
+		return err
+	}
+	c.subscribed = false
+	return nil
 }
 
 func (c *MotionSensorModule) publishMotion(status digitalstrom.ZoneStatus) error {
@@ -131,6 +165,9 @@ func (c *MotionSensorModule) publishMotion(status digitalstrom.ZoneStatus) error
 }
 
 func (c *MotionSensorModule) GetHomeAssistantEntities() ([]homeassistant.DiscoveryConfig, error) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
 	configs := make([]homeassistant.DiscoveryConfig, 0, len(c.motionZones))
 	zoneIDs := make([]string, 0, len(c.motionZones))
 	for zoneID := range c.motionZones {
